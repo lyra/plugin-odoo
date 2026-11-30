@@ -9,6 +9,43 @@
 -->
 
 <odoo>
+    <template id="lyra_payment_options" inherit_id="payment.form">
+        <xpath expr="//t[@t-set='mode']" position="before">
+            <t t-set="providers_sudo"
+               t-value="payment_methods_sudo._lyra_limit_checkout_inline_providers(providers_sudo)" />
+            <t t-set="payment_methods_sudo"
+               t-value="payment_methods_sudo.filtered(lambda method: method._get_gateway_checkout_providers(providers_sudo))" />
+        </xpath>
+        <xpath expr="//t[@t-foreach='payment_methods_sudo']/li" position="before">
+            <t t-set="gateway_checkout_providers"
+               t-value="pm_sudo._get_gateway_checkout_providers(providers_sudo)" />
+        </xpath>
+        <xpath expr="//t[@t-foreach='payment_methods_sudo']/li" position="attributes">
+            <attribute name="t-foreach">gateway_checkout_providers</attribute>
+            <attribute name="t-as">gateway_checkout_provider</attribute>
+        </xpath>
+    </template>
+
+    <template id="lyra_payment_option_label" inherit_id="payment.method_form">
+        <xpath expr="//t[@t-set='provider_sudo']" position="after">
+            <t t-set="provider_sudo" t-value="gateway_checkout_provider or provider_sudo" />
+            <t t-set="is_selected"
+               t-value="(pm_sudo.id == selected_method_id and len(gateway_checkout_providers) == 1) if gateway_checkout_provider else is_selected" />
+        </xpath>
+        <xpath expr="//input[@name='o_payment_radio']" position="attributes">
+            <attribute name="t-attf-id">o_payment_method_{{pm_sudo.id}}_{{provider_sudo.id}}</attribute>
+        </xpath>
+        <xpath expr="//label[hasclass('o_payment_option_label')]" position="before">
+            <!-- Shared by generated gateways so each preserves the others' provider labels. -->
+            <t t-set="payment_option_label"
+               t-value="provider_sudo.name if provider_sudo.code in ('lyra', 'lyramulti') else payment_option_label or pm_sudo.name" />
+        </xpath>
+        <xpath expr="//label[hasclass('o_payment_option_label')]" position="attributes">
+            <attribute name="t-out">payment_option_label</attribute>
+            <attribute name="t-attf-for">o_payment_method_{{pm_sudo.id}}_{{provider_sudo.id}}</attribute>
+        </xpath>
+    </template>
+
     <template id="lyra_provider_button">
         <form t-att-action="api_url" method="post">
             <input type="hidden" name="vads_site_id" t-att-value="vads_site_id" />
@@ -27,6 +64,10 @@
             <input type="hidden" name="vads_ext_info_order_ref" t-att-value="vads_ext_info_order_ref" />
             <input type="hidden" name="vads_contrib" t-att-value="vads_contrib" />
             <input type="hidden" name="signature" t-att-value="lyra_signature" />
+
+            <t t-foreach="(lyra_product_fields or {}).items()" t-as="product_field">
+                <input type="hidden" t-att-name="product_field[0]" t-att-value="product_field[1]" />
+            </t>
 
             <input type="hidden" name="vads_language" t-att-value="vads_language" />
             <input type="hidden" name="vads_available_languages" t-att-value="vads_available_languages" />
@@ -70,34 +111,26 @@
     </template>
 
     <template id="lyra_inline_embedded">
-        <t t-set="payment_provider_model" t-value="request.env['payment.provider'].sudo().search([('code', '=', 'lyra'), ('company_id', '=', request.website.company_id.id)])[0]" />
+        <t t-set="payment_provider_model" t-value="request.env['payment.provider'].sudo().browse(provider_id)" />
 
-        <t t-set="inline_form_values"
-           t-value="payment_provider_model._lyra_get_inline_form_values(
-               amount,
-               currency,
-               partner_id,
-               mode == 'validation',
-               payment_method_sudo=pm_sudo,
-               sale_order_id=sale_order_id,
-               invoice_id=invoice_id,
-           )"
-        />
-        <div name="o_lyra_element_container"
-            t-att-data-lyra-inline-form-values="inline_form_values"
-        />
-        <head>
-            <script t-att-src="payment_provider_model._lyra_get_javascript_server_url()"
-                t-att-kr-public-key="payment_provider_model._lyra_get_rest_public_key()"
-                t-att-kr-post-url-success="payment_provider_model._lyra_get_return_url()"
-                t-att-kr-post-url-refused="payment_provider_model._lyra_get_return_url()"
-                t-att-kr-language="payment_provider_model._lyra_get_embedded_language()">
-            </script>
-            <link rel="stylesheet" t-att-href="payment_provider_model._lyra_get_embedded_stylesheet_url()" />
-            <script t-att-src="payment_provider_model._lyra_get_embedded_stylesheet_script_url()"></script>
-        </head>
-        <body>
-            <div id="lyra-embedded-wrapper"></div>
-        </body>
+        <!-- Up to Odoo 17, the invoice portal page only provides the "invoice" record, not "invoice_id". -->
+        <t t-set="invoice_id" t-value="invoice_id or (invoice and invoice._name == 'account.move' and invoice.id) or request.params.get('invoice_id') or None" />
+
+        <!-- From Odoo 20, the inline form is always rendered by the payment form. -->
+        <t t-if="payment_provider_model._should_build_inline_form()">
+            <t t-set="inline_form_values"
+               t-value="payment_provider_model._lyra_get_inline_form_values(
+                   amount,
+                   currency,
+                   partner_id,
+                   mode == 'validation',
+                   payment_method_sudo=pm_sudo,
+                   sale_order_id=sale_order_id,
+                   invoice_id=invoice_id,
+               )"
+            />
+            <div name="o_lyra_element_container" t-att-data-lyra-inline-form-values="inline_form_values" />
+            <div t-attf-id="lyra-embedded-wrapper-{{provider_id}}" name="lyra-embedded-wrapper"></div>
+        </t>
     </template>
 </odoo>

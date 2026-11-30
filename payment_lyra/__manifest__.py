@@ -9,7 +9,7 @@
 
 {
     'name': 'Lyra Collect Payment Provider',
-    'version': '4.3.4',
+    'version': '4.4.0',
     'summary': 'Accept payments with Lyra Collect secure payment gateway.',
     'category': 'Accounting/Payment Providers',
     'author': 'Lyra Network',
@@ -19,9 +19,7 @@
     'data': [
         'views/payment_provider_views.xml',
         'views/payment_lyra_templates.xml',
-        'data/payment_method_data.xml',
         'data/payment_provider_data.xml',
-        'security/ir.model.access.csv',
     ],
     'assets': {
         'web.assets_frontend': [

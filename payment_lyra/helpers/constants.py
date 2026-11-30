@@ -31,11 +31,30 @@ LYRA_PARAMS = {
     'LANGUAGE': 'en',
 
     'GATEWAY_VERSION': 'V2',
-    'PLUGIN_VERSION': '4.3.4',
-    'CMS_IDENTIFIER': 'Odoo_17-19',
+    'PLUGIN_VERSION': '4.4.0',
+    'CMS_IDENTIFIER': 'Odoo_17-20',
     'REST_URL': 'https://api.lyra.com/api-payment/',
     'STATIC_URL': 'https://static.lyra.com/static/'
 }
+
+# Payment methods created at installation: (xml id suffix, provider code, name, code, primary xml id suffix, active, image).
+LYRA_PAYMENT_METHODS = [
+    ('lyra', 'lyra', 'Lyra Collect', 'lyra', None, True, 'payment/static/img/card.png'),
+    ('lyracb', 'lyra', 'CB', 'lyracb', 'lyra', True, 'payment_lyra/static/src/img/cb.png'),
+    ('lyravisa', 'lyra', 'Visa', 'lyravisa', 'lyra', True, 'payment/static/img/visa.png'),
+    ('lyramastercard', 'lyra', 'Mastercard', 'lyramastercard', 'lyra', True, 'payment/static/img/mastercard.png'),
+    ('lyraamex', 'lyra', 'American Express', 'lyraamex', 'lyra', True, 'payment/static/img/amex.png'),
+    ('lyraecardtebleue', 'lyra', 'e-Carte Bleue', 'lyraecartebleue', 'lyra', False, 'payment_lyra/static/src/img/e-cartebleue.png'),
+    ('lyravisaelectron', 'lyra', 'Visa Electron', 'lyravisaelectron', 'lyra', False, 'payment_lyra/static/src/img/visa_electron.png'),
+    ('lyravpay', 'lyra', 'V PAY', 'lyravpay', 'lyra', False, 'payment/static/img/vpay.png'),
+    ('lyraapplepay', 'lyra', 'Apple Pay', 'lyraapplepay', 'lyra', False, 'payment/static/img/apple_pay.png'),
+    ('lyrapaypal', 'lyra', 'PayPal', 'lyrapaypal', 'lyra', False, 'payment/static/img/paypal.png'),
+    ('lyramulti', 'lyramulti', 'Lyra Collect Multi', 'lyramulti', None, True, 'payment/static/img/card.png'),
+    ('lyramulticb', 'lyramulti', 'CB', 'lyramulticb', 'lyramulti', True, 'payment_lyra/static/src/img/cb.png'),
+    ('lyramultivisa', 'lyramulti', 'Visa', 'lyramultivisa', 'lyramulti', True, 'payment/static/img/visa.png'),
+    ('lyramultimastercard', 'lyramulti', 'Mastercard', 'lyramultimastercard', 'lyramulti', True, 'payment/static/img/mastercard.png'),
+    ('lyramultiamex', 'lyramulti', 'American Express', 'lyramultiamex', 'lyramulti', True, 'payment/static/img/amex.png'),
+]
 
 LYRA_LANGUAGES = {
     'cn': _lt("Chinese"),

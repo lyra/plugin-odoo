@@ -10,38 +10,39 @@
  */
 
 import paymentForm from '@payment/js/payment_form';
+import { _t } from '@web/core/l10n/translation';
 
 import { lyraCheckAmount,
          lyraHidePreMessage,
          lyraPrepareInlineForm,
          lyraProcessDirectFlow,
          lyraSubmitPayment,
-         lyraGetAmountToPay,
+         lyraGetInvoiceAmountToPay,
          lyraCheckInstallmentPayment
 } from '@payment_lyra/js/payment_utils';
 
-let can_process_payment = true;
-
 paymentForm.include({
-    init() {
+    async start() {
+        await this._super(...arguments);
+
+        this._lyraCleanupAmount = lyraCheckAmount(this.el);
+        this._lyraCleanupInstallments = lyraCheckInstallmentPayment(this.el);
+        lyraHidePreMessage(this.el);
+    },
+
+    destroy() {
+        this._lyraCleanupAmount?.();
+        this._lyraCleanupInstallments?.();
         this._super(...arguments);
-
-        // Update form token on amount update.
-        $(document).ready(function() {
-            if (typeof (KR) == 'undefined') {
-                return;
-            }
-
-            lyraCheckAmount();
-            lyraCheckInstallmentPayment();
-            lyraHidePreMessage();
-        });
     },
 
     _lyraGetInlineValues() {
-        const radio = document.querySelector('input[name="o_payment_radio"]:checked');
-        const inlineForm = this._getInlineForm(radio);
-        const lyraInlineForm = inlineForm.querySelector('[name="o_lyra_element_container"]');
+        const radio = this.el.querySelector('input[name="o_payment_radio"]:checked');
+        const inlineForm = radio ? this._getInlineForm(radio) : null;
+        const lyraInlineForm = inlineForm?.querySelector('[name="o_lyra_element_container"]');
+        if (!lyraInlineForm) {
+            return null;
+        }
 
         return JSON.parse(
             lyraInlineForm.dataset['lyraInlineFormValues']
@@ -49,50 +50,83 @@ paymentForm.include({
     },
 
     async _prepareInlineForm(providerId, providerCode, paymentOptionId, paymentMethodCode, flow) {
-        if ((typeof (KR) == "undefined") || (paymentMethodCode != "lyra")) {
+        if (providerCode !== 'lyra' || paymentMethodCode !== 'lyra') {
             await this._super(...arguments);
+
             return;
         }
 
         const inlineValues = this._lyraGetInlineValues();
-        if (inlineValues.length == 0) {
+        if (!inlineValues) {
+            await this._super(...arguments);
+
             return;
         }
 
-        let amountToPay = lyraGetAmountToPay(this);
-        if (amountToPay) {
-            inlineValues.amount = amountToPay;
+        this._lyraCanProcessPayment = true;
+
+        const invoiceAmountToPay = lyraGetInvoiceAmountToPay(this);
+        if (invoiceAmountToPay !== null) {
+            this.paymentContext.amount = invoiceAmountToPay;
+            inlineValues.amount = invoiceAmountToPay;
         }
 
-        // Set the flow to direct to avoid redirection to payment page on Odoo payment button clic.
-        this._setPaymentFlow('direct');
+        if (document.querySelector('#delivery_carrier')) {
+            inlineValues.forceUpdate = '1';
+        }
+
         this._disableButton(false);
 
-        await lyraPrepareInlineForm(inlineValues);
+        try {
+            if (!await lyraPrepareInlineForm(inlineValues, this.el)) {
+                return;
+            }
+
+            this._setPaymentFlow('direct');
+        } catch (error) {
+            const radio = this.el.querySelector('input[name="o_payment_radio"]:checked');
+            if (Number(radio?.dataset.providerId) !== providerId) {
+                return;
+            }
+
+            this._setPaymentFlow('redirect');
+            this._displayErrorDialog(
+                _t("Payment form unavailable"),
+                _t("You will be redirected to the payment page when you continue.")
+            );
+            console.error('Lyra Collect:', error);
+        }
+
+        this._enableButton();
     },
 
     async _processDirectFlow(providerCode, paymentOptionId, paymentMethodCode, processingValues) {
         if (providerCode !== 'lyra') {
             await this._super(...arguments);
+
             return;
         }
 
-        if (! can_process_payment) {
+        if (!this._lyraCanProcessPayment) {
             return;
         }
 
         var inlineValues = this._lyraGetInlineValues();
-        await lyraProcessDirectFlow(inlineValues, processingValues);
-
-        this._enableButton();
-        can_process_payment = false;
+        try {
+            await lyraProcessDirectFlow(inlineValues, processingValues);
+            this._lyraCanProcessPayment = false;
+        } catch (error) {
+            this._displayErrorDialog(_t("Payment processing failed"), error.message);
+        } finally {
+            this._enableButton();
+        }
     },
 
     async _initiatePaymentFlow(providerCode, paymentOptionId, paymentMethodCode, flow) {
-        if (providerCode == "lyra" && ! can_process_payment) {
+        if (providerCode == "lyra" && flow === 'direct' && !this._lyraCanProcessPayment) {
             lyraSubmitPayment();
             this._enableButton();
-            can_process_payment = false;
+            this._lyraCanProcessPayment = false;
 
             return;
         }

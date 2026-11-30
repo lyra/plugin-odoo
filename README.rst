@@ -50,6 +50,21 @@ IMPORTANT
   have to send back payment notification on the right database. Otherwise it will
   fail with a 404 error.
 
+Multiple provider configurations
+--------------------------------
+
+To offer several standard payment options or installment plans, duplicate the
+corresponding Lyra Collect provider in Odoo's Payment Providers configuration.
+Give each instance a distinct name. This name is displayed as its payment option at checkout.
+Only one Lyra Collect provider with embedded payment fields is displayed per checkout. 
+
+Configure each instance independently. Enable and publish each instance that
+should be offered, and configure its company, website, amount, country, and
+currency restrictions using the options available in your Odoo.
+
+Duplicating a provider does not require a separate Lyra account; instances may
+share credentials while retaining different payment configurations.
+
 Author
 =======
 

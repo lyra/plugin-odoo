@@ -2,6 +2,10 @@
     display: none;
 }
 
+#o_payment_form .position-relative {
+    z-index: auto !important;
+}
+
 .kr-smart-form-modal-button {
     display: none !important;
 }

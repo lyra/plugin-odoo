@@ -1,3 +1,11 @@
+4.4.0, 2026-11-30
+=============
+- Compatibility with Odoo 20.
+- Handle multiple instances of payment providers.
+- Bug fix: Fix payment of invoice with embedded payment for Odoo 17 versions.
+- Update list of supported payment means.
+- Update list of supported currencies.
+
 4.3.4, 2026-10-20
 =============
 - Bug fix: Fix security vulnerability caused by the use of eval.
