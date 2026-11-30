@@ -9,11 +9,12 @@
 
 from datetime import datetime
 import logging
+import re
 
 from odoo import models, api, fields, _
 from odoo.addons.payment import utils as payment_utils
 from odoo.exceptions import ValidationError
-from odoo.tools.float_utils import float_compare
+from odoo.tools.float_utils import float_compare, float_round
 
 from ..helpers import tools
 
@@ -101,36 +102,119 @@ class TransactionLyra(models.Model):
             'vads_ship_to_phone_num': partner_ship_to_phone_num
         })
 
+        self._lyra_add_cart_products(values)
+
+        values['lyra_product_fields'] = {
+            key: value for key, value in values.items()
+            if key.startswith('vads_product_') or key == 'vads_nb_products'
+        }
+
         values['lyra_signature'] = self.provider_id._lyra_generate_sign(self, values)
         values['api_url'] = self.provider_id.lyra_get_form_action_url()
         return values
 
+    def _lyra_add_cart_products(self, values):
+        sale_order = self.sale_order_ids[:1]
+        is_invoice = False
+
+        if sale_order:
+            entity = sale_order
+        else:
+            invoices = self.invoice_ids[:1] if 'invoice_ids' in self._fields else self.env['account.move']
+            if not invoices:
+                invoices = self.env['account.move'].sudo().search([('transaction_ids', 'in', self.ids)], limit=1)
+
+            entity = invoices
+            is_invoice = bool(invoices)
+
+        if not entity:
+            return
+
+        lines = entity.invoice_line_ids if is_invoice else entity.order_line
+        quantity_field = 'quantity' if is_invoice else 'product_uom_qty'
+        currency = entity.currency_id
+        for line in lines:
+            if line.display_type not in (False, None, 'product') or not line.product_id:
+                continue
+
+            quantity = int(line[quantity_field])
+            if quantity <= 0:
+                continue
+
+            discount = line.discount if 'discount' in line._fields else 0
+            unit_price = line.price_unit * (1 - discount / 100.0)
+            tax_field = 'tax_ids' if 'tax_ids' in line._fields else 'tax_id'
+            tax_details = line[tax_field].compute_all(
+                unit_price,
+                currency,
+                quantity=1,
+                product=line.product_id,
+                partner=entity.partner_id,
+            )
+
+            price_excluded = tax_details['total_excluded']
+            amount = int(float_round(
+                currency.round(price_excluded) * (10 ** currency.decimal_places),
+                precision_digits=0,
+            ))
+
+            if amount <= 0:
+                continue
+
+            tax_amount = tax_details['total_included'] - price_excluded
+            vat = '{:.4f}'.format(tax_amount / price_excluded * 100 if price_excluded else 0)
+            label = re.sub(r'[<>"+-]', ' ', line.name or '')[:255]
+
+            added = self.provider_id._lyra_add_product(
+                values,
+                label,
+                amount,
+                quantity,
+                line.product_id.id,
+                vat=vat,
+            )
+
+            if not added:
+                _logger.warning('Lyra redirect cart product omitted: generated fields failed validation.')
+
     def _lyra_get_tx_from_notification_data(self, notification_data):
         is_rest, shasign, status, reference = notification_data.get('is_rest'), notification_data.get('signature'), notification_data.get('vads_trans_status'), notification_data.get('vads_ext_info_order_ref') or notification_data.get('vads_order_id')
+        if not reference or not status or (not shasign and not is_rest):
+            error_msg = 'Lyra Collect : received bad data'
+            _logger.error(error_msg)
+
+            raise ValidationError(error_msg)
+
+        domain = [('provider_code', 'in', ['lyra', 'lyramulti'])]
+        provider_id = notification_data.get('vads_ext_info_provider_id')
+        if provider_id:
+            try:
+                provider_id = int(provider_id)
+            except (TypeError, ValueError):
+                raise ValidationError(_('Invalid Lyra provider ID.'))
+
+            domain.append(('provider_id', '=', provider_id))
 
         if is_rest and not notification_data.get('vads_ext_info_order_ref'):
             is_invoice = notification_data.get('vads_ext_info_is_invoice')
             if is_invoice and is_invoice == 'true':
                 invoice = self.env['account.move'].sudo().search([('payment_reference', '=', notification_data.get('vads_order_id'))]).exists()
-                if invoice and len(invoice.transaction_ids) > 0:
-                    tx = invoice.transaction_ids[0]
+                transactions = invoice.transaction_ids.filtered_domain(domain)
+                if transactions:
+                    tx = transactions[:1]
                     reference = tx.reference
                 else:
-                    tx = self.search([('reference', '=', reference)])
+                    tx = self.search(domain + [('reference', '=', reference)])
             else:
                 sale_order = self.env['sale.order'].sudo().search([('name', '=', notification_data.get('vads_order_id'))]).exists()
-                if sale_order and len(sale_order.transaction_ids) > 0:
-                    tx = sale_order.transaction_ids[0]
+                transactions = sale_order.transaction_ids.filtered_domain(domain)
+                if transactions:
+                    tx = transactions[:1]
                     reference = tx.reference
                 else:
-                    tx = self.search([('reference', '=', reference)])
+                    tx = self.search(domain + [('reference', '=', reference)])
         else:
-            if not reference or not status or (not shasign and not is_rest):
-                error_msg = 'Lyra Collect : received bad data'
-                _logger.error(error_msg)
-                raise ValidationError(error_msg)
-
-            tx = self.search([('reference', '=', reference)])
+            tx = self.search(domain + [('reference', '=', reference)])
 
         if not tx or len(tx) > 1:
             error_msg = 'Lyra Collect: received data for reference {}'.format(reference)
@@ -156,16 +240,22 @@ class TransactionLyra(models.Model):
     def _get_tx_from_notification_data(self, provider_code, notification_data):
         if provider_code in ['lyra', 'lyramulti']:
             return self._lyra_get_tx_from_notification_data(notification_data)
-        elif hasattr(self, '_search_by_reference') and callable(getattr(self, '_search_by_reference')):
-            return super()._search_by_reference(provider_code, notification_data)
-        else:
-            return super()._get_tx_from_notification_data(provider_code, notification_data)
+
+        # Delegate to the next override in the chain so other modules (e.g. other providers) are not bypassed.
+        parent = super()
+        if hasattr(parent, '_get_tx_from_notification_data'):
+            return parent._get_tx_from_notification_data(provider_code, notification_data)
+
+        return self._search_by_reference(provider_code, notification_data)
 
     def _handle_notification_data(self, provider_code, notification_data):
         if hasattr(super(), '_handle_notification_data') and callable(getattr(super(), '_handle_notification_data')):
             return super()._handle_notification_data(provider_code, notification_data)
 
-        return super()._process(provider_code, notification_data)
+        tx = self._get_tx_from_notification_data(provider_code, notification_data)
+        tx._process_notification_data(notification_data)
+
+        return tx
 
     def _apply_updates(self, payment_data):
         """Override of `payment` to update the transaction based on the payment data."""
@@ -201,7 +291,11 @@ class TransactionLyra(models.Model):
         if self.provider_code not in ['lyra', 'lyramulti']:
             return
 
-        self.provider_reference = notification_data.get('vads_ext_info_order_ref') or notification_data.get('vads_order_id')
+        # Idempotency guard for concurrent return/IPN callbacks on the same transaction.
+        if self.state in ('done', 'cancel'):
+            _logger.info('Lyra Collect: skip duplicate notification for transaction %s already in state %s.', self.reference, self.state)
+
+            return
 
         html_3ds = _('3DS authentication: ')
         if notification_data.get('vads_threeds_status') == 'Y':
@@ -226,16 +320,16 @@ class TransactionLyra(models.Model):
 
         status = notification_data.get('vads_trans_status')
         if status in self.lyra_statuses['success']:
-            self.write(values)
-            self._set_done()
+            self.with_context(payment_safe_write=True).write(values)
+            self.with_context(payment_safe_write=True)._set_done()
         elif status in self.lyra_statuses['pending']:
-            self.write(values)
-            self._set_pending()
+            self.with_context(payment_safe_write=True).write(values)
+            self.with_context(payment_safe_write=True)._set_pending()
         elif status in self.lyra_statuses['cancel']:
-            self.write({
+            self.with_context(payment_safe_write=True).write({
                 'state_message': 'Payment for transaction #%s is cancelled (%s).' % (self.reference, notification_data.get('vads_result')),
             })
-            self._set_canceled()
+            self.with_context(payment_safe_write=True)._set_canceled()
         else:
             auth_result = notification_data.get('vads_auth_result')
             auth_message = _('See the transaction details for more information ({}).').format(auth_result)
@@ -248,5 +342,5 @@ class TransactionLyra(models.Model):
                 'lyra_auth_result': auth_message,
             })
 
-            self.write(values)
-            self._set_error('Payment for transaction #%s is refused.' % (self.reference))
+            self.with_context(payment_safe_write=True).write(values)
+            self.with_context(payment_safe_write=True)._set_error('Payment for transaction #%s is refused.' % (self.reference))

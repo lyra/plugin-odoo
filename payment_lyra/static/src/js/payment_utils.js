@@ -10,59 +10,116 @@
  */
 
 let popin = false;
+let sdkPromise;
+let preparationId = 0;
+let displayPromise = Promise.resolve();
+const themeScripts = new Map();
 
-export function lyraCheckAmount() {
-    if ($('#amount_total_summary').length === 0) {
-        return;
+function getKR() {
+    if (typeof KR === 'undefined') {
+        throw new Error('Lyra Collect: KR is undefined.');
     }
 
-    var observer = new MutationObserver( function(mutations) {
-        mutations.forEach((mutation) => {
-            const checkedRadio = document.querySelectorAll("[data-payment-method-code='lyra']")[0];
-            if (checkedRadio && checkedRadio.checked) {
-                console.log("Amount total summary has changed. We may have to re-create the form token.");
-                checkedRadio.click();
-            }
+    return KR;
+}
+
+function loadScript(url, attributes = {}) {
+    return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = url;
+        Object.entries(attributes).forEach(([name, value]) => script.setAttribute(name, value));
+        script.onload = resolve;
+        script.onerror = () => {
+            script.remove();
+            reject(new Error('Lyra Collect: unable to load payment script.'));
+        };
+        document.head.appendChild(script);
+    });
+}
+
+async function loadEmbeddedAssets(values) {
+    if (!sdkPromise) {
+        sdkPromise = loadScript(values.javascript_url, {
+            'kr-public-key': values.public_key,
+            'kr-post-url-success': values.return_url,
+            'kr-post-url-refused': values.return_url,
+            'kr-language': values.language,
+        }).catch(error => {
+            sdkPromise = undefined;
+            throw error;
         });
+    }
+
+    await sdkPromise;
+
+    if (!themeScripts.has(values.theme_script_url)) {
+        themeScripts.set(values.theme_script_url, loadScript(values.theme_script_url).catch(error => {
+            themeScripts.delete(values.theme_script_url);
+            throw error;
+        }));
+    }
+
+    await themeScripts.get(values.theme_script_url);
+}
+
+export function lyraCheckAmount(root = document) {
+    const amountTotalSummary = root.querySelector?.('#amount_total_summary') || document.querySelector('#amount_total_summary');
+    if (!amountTotalSummary) {
+        return () => {};
+    }
+
+    const observer = new MutationObserver(() => {
+        const checkedRadio = root.querySelector('input[name="o_payment_radio"][data-provider-code="lyra"]:checked');
+        updateInlineForm(checkedRadio);
     });
 
-    // Configure and start observing the target element for changes in child nodes.
-    var config = { characterData: true, childList: true, subtree: true };
+    observer.observe(amountTotalSummary, { characterData: true, childList: true, subtree: true });
 
-    var amount_total_summary = document.querySelector('#amount_total_summary');
-    observer.observe(amount_total_summary, config);
+    return () => observer.disconnect();
 }
 
-export function lyraCheckInstallmentPayment() {
-    if ($('#o_payment_installments_tab').length === 0) {
-        return;
+export function lyraCheckInstallmentPayment(root = document) {
+    const scope = root.closest?.('#pay_with') || root;
+    if (!scope.querySelector('#o_payment_installments_tab')) {
+        return () => {};
     }
 
-    const checkedRadio = document.querySelectorAll("[data-payment-method-code='lyra']")[0];
-    $("#o_payment_installments_tab").on("click", function() {
+    const onClick = () => {
+        const checkedRadio = root.querySelector('input[name="o_payment_radio"][data-provider-code="lyra"]:checked');
         updateInlineForm(checkedRadio);
-    })
+    };
 
-    $("#o_payment_full_tab").on("click", function() {
-        updateInlineForm(checkedRadio);
-    })
+    const tabs = scope.querySelectorAll('#o_payment_installments_tab, #o_payment_full_tab');
+    tabs.forEach(tab => tab.addEventListener('click', onClick));
+
+    return () => tabs.forEach(tab => tab.removeEventListener('click', onClick));
 }
 
-export function lyraHidePreMessage() {
-    if ($('#lyra-embedded-wrapper').length > 0) {
-        let paymentOption = document.querySelector('input[data-provider-code="lyra"]');
-        if (paymentOption) {
-            parent = paymentOption.parentElement.parentElement.parentElement;
-            let elem = parent.children[1];
-
-            if (parent.nextElementSibling.contains($('#lyra-embedded-wrapper')[0])) {
-                elem.textContent = '';
-            }
+export function lyraHidePreMessage(root = document) {
+    for (const paymentOption of root.querySelectorAll('input[data-provider-code="lyra"]')) {
+        const parent = paymentOption.parentElement?.parentElement?.parentElement;
+        const message = parent?.children[1];
+        const inlineForm = parent?.nextElementSibling;
+        if (message && inlineForm?.querySelector('[name="lyra-embedded-wrapper"]')) {
+            message.textContent = '';
         }
     }
 }
 
-export async function lyraPrepareInlineForm(inlineValues) {
+export async function lyraPrepareInlineForm(inlineValues, root = document) {
+    const currentPreparation = ++preparationId;
+    const isSelected = () => {
+        const radio = root.querySelector('input[name="o_payment_radio"]:checked');
+        return currentPreparation === preparationId &&
+            Number(radio?.dataset.providerId) === inlineValues.provider_id;
+    };
+
+    await loadEmbeddedAssets(inlineValues);
+
+    if (!isSelected()) {
+        return false;
+    }
+
     var deliveryCarrier = document.querySelector('#delivery_carrier');
     if (deliveryCarrier !== null) {
         localStorage.removeItem('lyraFormToken');
@@ -72,41 +129,77 @@ export async function lyraPrepareInlineForm(inlineValues) {
     // If there is already a stored token, check if payment data has changed.
     var formToken = getLyraItem('lyraFormToken');
     var tokenData = getLyraItem('lyraFormTokenData');
-    if ((formToken !== null) && (tokenData == JSON.stringify(inlineValues))) {
+    if ((formToken !== null) && (tokenData === JSON.stringify(inlineValues))) {
         console.log('Payment details did not change on method display. Use the existing token.');
-        lyraDisplayEmbeddedForm(formToken, inlineValues);
     } else {
-        await fetch('/payment/lyra/createFormToken', {
+        const response = await fetch('/payment/lyra/createFormToken', {
             method: "POST",
             headers: {
                 "Content-Type":"application/json",
             },
             body: JSON.stringify(inlineValues),
-        }).then(response => { return response.json() })
-            .then(data => {
-            // If form token was not created , fallback to redirection mode.
-            if (data["formToken"] === false) {
+        });
+
+        if (!response.ok) {
+            throw new Error('Lyra Collect: unable to create payment token.');
+        }
+
+        await response.json().then(async data => {
+            if (!isSelected()) {
                 return;
-            } else {
-                formToken = data["formToken"];
-                setLyraItem('lyraFormToken', formToken, 15*60*1000);
-                setLyraItem('lyraFormTokenData', JSON.stringify(inlineValues), 15*60*1000);
             }
 
-            lyraDisplayEmbeddedForm(formToken, inlineValues);
+            if (!data.formToken || data.formToken === 'NO_UPDATE') {
+                throw new Error('Lyra Collect: unable to create payment token.');
+            }
+
+            formToken = data.formToken;
+            setLyraItem('lyraFormToken', formToken, 15*60*1000);
+            setLyraItem('lyraFormTokenData', JSON.stringify(inlineValues), 15*60*1000);
         });
     }
+    // The SDK is global: serialize updates and discard responses for old selections.
+    const display = displayPromise.then(async () => {
+        if (isSelected()) {
+            await lyraDisplayEmbeddedForm(formToken, inlineValues, root, isSelected);
+        }
+    });
+
+    displayPromise = display.catch(() => {});
+    await display;
+
+    return isSelected();
 }
 
-async function lyraDisplayEmbeddedForm(formToken, inlineValues) {
+async function lyraDisplayEmbeddedForm(formToken, inlineValues, root, isSelected) {
+    const KR = getKR();
+    await KR.removeForms();
+    if (!isSelected()) {
+        return;
+    }
+
+    let stylesheet = document.getElementById('lyra-embedded-stylesheet');
+    if (!stylesheet) {
+        stylesheet = document.createElement('link');
+        stylesheet.id = 'lyra-embedded-stylesheet';
+        stylesheet.rel = 'stylesheet';
+        document.head.appendChild(stylesheet);
+    }
+
+    stylesheet.href = inlineValues.stylesheet_url;
+    const wrapper = root.querySelector(`#lyra-embedded-wrapper-${inlineValues.provider_id}`);
+    if (!wrapper) {
+        throw new Error('Lyra Collect: embedded payment wrapper not found.');
+    }
+
+    wrapper.replaceChildren();
+    popin = inlineValues["pop_in"] === "1";
     // Create a div for embedded form.
     let embeddedDiv = document.createElement("div");
     embeddedDiv.setAttribute("class", "kr-smart-form");
 
     if (inlineValues["pop_in"] === "1") {
-        popin = true;
         embeddedDiv.setAttribute("kr-popin", "");
-        document.getElementById("lyra-embedded-wrapper").appendChild(embeddedDiv);
     } else {
         embeddedDiv.setAttribute("kr-single-payment-button", "");
     }
@@ -118,48 +211,46 @@ async function lyraDisplayEmbeddedForm(formToken, inlineValues) {
         }
     }
 
-    document.getElementById("lyra-embedded-wrapper").appendChild(embeddedDiv);
+    wrapper.appendChild(embeddedDiv);
 
-    var __vadsFormConfig = { formToken: formToken };
-    if (inlineValues["compact"] === "1") {
-        __vadsFormConfig['cardForm'] = { layout: 'compact' };
-        __vadsFormConfig['smartForm']= { layout: 'compact'};
-    }
+    const layout = inlineValues["compact"] === "1" ? 'compact' : 'default';
+    var lyraFormConfig = {
+        formToken: formToken,
+        publicKey: inlineValues.public_key,
+        language: inlineValues.language,
+        cardForm: { layout: layout },
+        smartForm: { layout: layout },
+    };
 
-    await KR.setFormConfig(__vadsFormConfig);
+    await KR.setFormConfig(lyraFormConfig);
 }
 
 export async function lyraProcessDirectFlow(inlineValues, processingValues) {
-    var formToken = getLyraItem('lyraFormToken');
+    // Bind the submitted token to the newly created transaction, not the checkout preview.
+    const KR = getKR();
+    const response = await fetch('/payment/lyra/createFormToken', {
+        method: "POST",
+        headers: {
+            "Content-Type":"application/json",
+        },
+        body: JSON.stringify(processingValues),
+    });
 
-    if (getLyraItem('lyraFormTokenData') == JSON.stringify(inlineValues)) {
-        console.log('Payment details did not change on payment submit. Use the existing token.');
-    } else {
-        await fetch('/payment/lyra/createFormToken', {
-            method: "POST",
-            headers: {
-                "Content-Type":"application/json",
-            },
-            body: JSON.stringify(processingValues),
-        }).then(response => { return response.json() })
-            .then(async data => {
-            if (! data["formToken"]) {
-                console.log('Error while creating form token.');
-            } else if (data["formToken"] == 'NO_UPDATE') {
-                console.log('Payment details did not change on payment submit. Use the existing token.');
-            } else {
-                formToken = data["formToken"];
-            }
-        });
+    if (!response.ok) {
+        throw new Error('Lyra Collect: unable to create payment token. Please refresh the payment details.');
     }
 
-    if (formToken) {
-        await KR.setFormConfig({ formToken: formToken });
-        lyraSubmitPayment();
+    const data = await response.json();
+    if (!data.formToken || data.formToken === 'NO_UPDATE') {
+        throw new Error('Lyra Collect: unable to create payment token. Please refresh the payment details.');
     }
+
+    await KR.setFormConfig({ formToken: data.formToken, publicKey: inlineValues.public_key });
+    lyraSubmitPayment();
 }
 
 export function lyraSubmitPayment() {
+    const KR = getKR();
     if (popin) {
         KR.openPopin();
     } else {
@@ -167,18 +258,22 @@ export function lyraSubmitPayment() {
     }
 }
 
-export function lyraGetAmountToPay(paymentForm) {
+export function lyraGetInvoiceAmountToPay(paymentForm) {
     const paymentDialog = paymentForm.el.closest("#pay_with");
     const chosenPaymentDetails = paymentDialog
         ? paymentDialog.querySelector(".o_btn_payment_tab.active")
         : null;
 
     if (chosenPaymentDetails) {
-        if (chosenPaymentDetails.id === "o_payment_installments_tab") {
-            return parseFloat(paymentForm.paymentContext.invoiceNextAmountToPay);
-        } else {
-            return parseFloat(paymentForm.paymentContext.invoiceAmountDue);
+        const amount = chosenPaymentDetails.id === "o_payment_installments_tab"
+            ? parseFloat(paymentForm.paymentContext.invoiceNextAmountToPay)
+            : parseFloat(paymentForm.paymentContext.invoiceAmountDue);
+
+        if (Number.isNaN(amount)) {
+            return null;
         }
+
+        return amount;
     }
 
     return null;
@@ -196,7 +291,6 @@ function setLyraItem(key, value, ttl) {
 function getLyraItem(key) {
     let item = localStorage.getItem(key);
 
-    // if the item doesn't exist, return null
     if (!item) {
         return null;
     }
@@ -211,6 +305,7 @@ function getLyraItem(key) {
     if (item.expiry && Date.now() > item.expiry) {
         // If the item is expired, delete the item from storage and return null
         localStorage.removeItem(key);
+
         return null;
     }
 

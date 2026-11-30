@@ -15,8 +15,8 @@
             <field name="model">payment.provider</field>
             <field name="inherit_id" ref="payment.payment_provider_form" />
             <field name="arch" type="xml">
-                <group name="provider_credentials" position='after'>
-                    <div invisible="code not in ('lyra', 'lyramulti')">
+                <group name="provider_credentials" position='inside'>
+                    <div colspan="2" class="w-100" invisible="code not in ('lyra', 'lyramulti')">
                         <group name="lyra_module_information" string="MODULE INFORMATION">
                             <field name="lyra_doc" />
                         </group>

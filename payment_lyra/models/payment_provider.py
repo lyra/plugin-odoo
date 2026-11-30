@@ -14,11 +14,21 @@ import hmac
 import logging
 from os import path
 
-from pkg_resources import parse_version
+try:
+    from packaging.version import parse as parse_version
+except ImportError:
+    from pkg_resources import parse_version
 
 from odoo import models, api, fields, _, release
 from odoo.exceptions import ValidationError
-from odoo.tools import convert_xml_import
+
+try:
+    # Older Odoo versions
+    from odoo.tools import convert_xml_import
+except ImportError:
+    # Newer Odoo versions
+    from odoo.tools.convert import convert_xml_import
+
 from odoo.tools import float_round
 from odoo.tools import get_lang
 from odoo.http import request
@@ -34,6 +44,10 @@ import re
 import json
 
 _logger = logging.getLogger(__name__)
+_PRODUCT_LABEL_INVALID_CHARS_REGEX = re.compile(r'[<>"+-]')
+_PRODUCT_AMOUNT_QTY_REGEX = re.compile(r'[1-9]\d*')
+_PRODUCT_REF_SANITIZE_REGEX = re.compile(r'[^A-Za-z0-9]')
+_PRODUCT_VAT_REGEX = re.compile(r'(?:\d{1,12}|\d{1,2}\.\d{1,4})')
 
 class ProviderLyra(models.Model):
     _inherit = 'payment.provider'
@@ -122,15 +136,9 @@ class ProviderLyra(models.Model):
     lyra_embedded_payment_attempts = fields.Char(string='Payment attempts number for cards', help='Maximum number of payment by cards retries after a failed payment (between 0 and 2). If blank, the gateway default value is 2.')
 
     image = fields.Char()
-    environment = fields.Char()
-
-    lyra_redirect = False
 
     @api.model
-    def _get_compatible_providers(self, *args, currency_id=None, **kwargs):
-        """ Override of payment to unlist Lyra Collect providers when the currency is not supported. """
-        providers = super()._get_compatible_providers(*args, currency_id=currency_id, **kwargs)
-
+    def _lyra_filter_unsupported_currency(self, providers, currency_id):
         currency = self.env['res.currency'].browse(currency_id).exists()
         if currency and currency.name and tools.find_currency_by_code(currency.name) is None:
             providers = providers.filtered(
@@ -138,6 +146,20 @@ class ProviderLyra(models.Model):
             )
 
         return providers
+
+    @api.model
+    def _get_compatible_providers(self, company_id, partner_id, amount, currency_id=None, *args, **kwargs):
+        """ Override of payment (up to Odoo 19) to unlist Lyra Collect providers when the currency is not supported. """
+        providers = super()._get_compatible_providers(company_id, partner_id, amount, currency_id, *args, **kwargs)
+
+        return self._lyra_filter_unsupported_currency(providers, currency_id)
+
+    @api.model
+    def _find_available_providers(self, *args, currency_id=None, **kwargs):
+        """ Override of payment (from Odoo 20) to unlist Lyra Collect providers when the currency is not supported. """
+        providers = super()._find_available_providers(*args, currency_id=currency_id, **kwargs)
+
+        return self._lyra_filter_unsupported_currency(providers, currency_id)
 
     @api.model
     def multi_add(self, filename, noupdate):
@@ -164,9 +186,15 @@ class ProviderLyra(models.Model):
 
         return None
 
+    def _lyra_is_test_mode(self):
+        # Odoo 20 replaced the "state" selection field by the "is_live" boolean field.
+        if 'is_live' in self._fields:
+            return not self.is_live
+
+        return self.state != 'enabled'
+
     def _get_ctx_mode(self):
-        ctx_key = self.state
-        ctx_value = 'TEST' if ctx_key == 'test' else 'PRODUCTION'
+        ctx_value = 'TEST' if self._lyra_is_test_mode() else 'PRODUCTION'
 
         return ctx_value
 
@@ -186,6 +214,53 @@ class ProviderLyra(models.Model):
             shasign = base64.b64encode(hmac.new(key.encode('utf-8'), sign.encode('utf-8'), sha256).digest()).decode('utf-8')
 
         return shasign
+
+    def _lyra_add_product(self, values, label, amount, qty, ref, product_type=None, vat=None):
+        """Add one product's vads_* fields to a Lyra Collect request before signing it."""
+        try:
+            index = int(values.get('vads_nb_products') or 0)
+        except (TypeError, ValueError):
+            return False
+
+        if index < 0:
+            return False
+
+        amount = str(amount).strip()
+        qty = str(qty).strip()
+        if (
+            not _PRODUCT_AMOUNT_QTY_REGEX.fullmatch(amount)
+            or not _PRODUCT_AMOUNT_QTY_REGEX.fullmatch(qty)
+        ):
+            return False
+
+        product_values = {
+            'vads_product_amount{}'.format(index): amount,
+            'vads_product_qty{}'.format(index): qty,
+        }
+
+        label = re.sub(r'\r\n|\r|\n', ' ', str(label))
+        label = _PRODUCT_LABEL_INVALID_CHARS_REGEX.sub(' ', label).strip()[:255]
+        if label:
+            product_values['vads_product_label{}'.format(index)] = label
+
+        ref = _PRODUCT_REF_SANITIZE_REGEX.sub('', str(ref))[:64]
+        if ref:
+            product_values['vads_product_ref{}'.format(index)] = ref
+
+        if product_type is not None:
+            product_type_value = re.sub(r'\r\n|\r|\n', ' ', str(product_type)).strip()[:30]
+            if product_type_value:
+                product_values['vads_product_type{}'.format(index)] = product_type_value
+
+        if vat is not None:
+            vat_value = str(vat).strip()
+            if _PRODUCT_VAT_REGEX.fullmatch(vat_value):
+                product_values['vads_product_vat{}'.format(index)] = vat_value
+
+        values.update(product_values)
+        values['vads_nb_products'] = str(index + 1)
+
+        return True
 
     def _lyra_payment_config(self, amount):
         if self.code == 'lyramulti':
@@ -234,7 +309,7 @@ class ProviderLyra(models.Model):
         validation_mode = self.lyra_validation_mode if self.lyra_validation_mode != '-1' else ''
 
         # Enable redirection?
-        ProviderLyra.lyra_redirect = True if str(self.lyra_redirect_enabled) == '1' else False
+        redirect_enabled = str(self.lyra_redirect_enabled) == '1'
 
         order_id = re.sub("[^0-9a-zA-Z_-]+", "", values.get('reference'))
 
@@ -264,7 +339,7 @@ class ProviderLyra(models.Model):
             'vads_threeds_mpi': threeds_mpi
         })
 
-        if ProviderLyra.lyra_redirect:
+        if redirect_enabled:
             tx_values.update({
                 'vads_redirect_success_timeout': self.lyra_redirect_success_timeout or '',
                 'vads_redirect_success_message': self.lyra_redirect_success_message or '',
@@ -300,7 +375,7 @@ class ProviderLyra(models.Model):
 
         currency = self._lyra_get_currency(data['currency_id'])
 
-        if "amount" in data:
+        if "amount" in data and not "forceUpdate" in data:
             amount = float(data['amount'])
         else:
             amount = float(entity.amount_total)
@@ -380,7 +455,7 @@ class ProviderLyra(models.Model):
         if self.code not in ['lyra', 'lyramulti']:
             return super()._get_default_payment_method_codes()
 
-        return self.code
+        return [self.code]
 
     def get_lyra_currencies(self):
         first_elements = []
@@ -401,19 +476,19 @@ class ProviderLyra(models.Model):
         return supported_currencies
 
     def _lyra_get_rest_password(self):
-        if self.state == 'test':
+        if self._lyra_is_test_mode():
             return str(self.lyra_test_password)
 
         return str(self.lyra_prod_password)
 
     def _lyra_get_rest_public_key(self):
-        if self.state == 'test':
+        if self._lyra_is_test_mode():
             return str(self.lyra_public_test_key)
 
         return str(self.lyra_public_production_key)
 
     def _lyra_get_rest_sha256_key(self):
-        if self.state == 'test':
+        if self._lyra_is_test_mode():
             return str(self.lyra_sha256_test_key)
 
         return str(self.lyra_sha256_prod_key)
@@ -462,10 +537,16 @@ class ProviderLyra(models.Model):
             "invoice_address_id": "",
             "shipping_address_id": "",
             "pop_in": self.lyra_embedded_pop_in,
-            "compact": self.lyra_embedded_compact_mode
+            "compact": self.lyra_embedded_compact_mode,
+            "public_key": self._lyra_get_rest_public_key(),
+            "language": self._lyra_get_embedded_language(),
+            "return_url": self._lyra_get_return_url(),
+            "javascript_url": self._lyra_get_javascript_server_url(),
+            "stylesheet_url": self._lyra_get_embedded_stylesheet_url(),
+            "theme_script_url": self._lyra_get_embedded_stylesheet_script_url(),
         }
 
-        if sale_order_id is not None:
+        if sale_order_id:
             sale_order = request.env['sale.order'].sudo().search([('id', '=', sale_order_id)]).exists()
 
             values.update({
@@ -474,8 +555,15 @@ class ProviderLyra(models.Model):
                 "shipping_address_id": sale_order.partner_shipping_id.id,
             })
         else:
-            if invoice_id is not None:
+            if invoice_id:
+                try:
+                    invoice_id = int(invoice_id)
+                except (TypeError, ValueError):
+                    raise ValidationError(_('Invalid invoice ID.'))
+
                 invoice = request.env['account.move'].sudo().search([('id', '=', invoice_id)]).exists()
+                if not invoice:
+                    raise ValidationError(_('Invoice not found.'))
 
                 values.update({
                     "invoice_id": invoice_id,
@@ -485,7 +573,7 @@ class ProviderLyra(models.Model):
 
         return json.dumps(values)
 
-    def _should_build_inline_form(self, is_validation=True):
+    def _should_build_inline_form(self, is_validation=False):
         if (self.code == 'lyramulti'):
             return False
 
@@ -495,4 +583,7 @@ class ProviderLyra(models.Model):
 
             return False
 
-        return super()._should_build_inline_form(is_validation=True)
+        # The method no longer exists in the payment module from Odoo 20.
+        parent = getattr(super(), '_should_build_inline_form', None)
+
+        return parent(is_validation) if parent else False

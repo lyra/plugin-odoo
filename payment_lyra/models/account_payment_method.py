@@ -9,6 +9,7 @@ class AccountPaymentMethod(models.Model):
     @api.model
     def _get_payment_method_information(self):
         res = super()._get_payment_method_information()
-        res['lyra'] = {'mode': 'unique', 'domain': [('type', '=', 'bank')]}
-        res['lyramulti'] = {'mode': 'unique', 'domain': [('type', '=', 'bank')]}
+        res.setdefault('lyra', {'mode': 'unique', 'domain': [('type', '=', 'bank')]})
+        res.setdefault('lyramulti', {'mode': 'unique', 'domain': [('type', '=', 'bank')]})
+
         return res

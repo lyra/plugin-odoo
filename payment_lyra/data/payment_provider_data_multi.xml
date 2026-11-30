@@ -15,10 +15,9 @@
             <field name="image" type="base64" file="payment_lyra/static/src/img/logo.png" />
             <field name="image_128" type="base64" file="payment_lyra/static/src/img/logo.png" />
             <field name="code">lyramulti</field>
-            <field name="state">test</field>
+            <field name="is_published">False</field>
             <field name="company_id" ref="base.main_company" />
             <field name="redirect_form_view_id" ref="lyra_provider_button" />
-            <field name="environment">test</field>
             <field name="pre_msg"><![CDATA[<p>You will be redirected to the Lyra Collect website after clicking on the payment button.</p>]]></field>
 
             <field name="lyra_capture_delay"></field>
@@ -31,11 +30,6 @@
             <field name="lyra_redirect_success_timeout">5</field>
             <field name="lyra_redirect_error_timeout">5</field>
             <field name="lyra_return_mode">POST</field>
-            <field name="payment_method_ids"
-                eval="[Command.set([
-                          ref('payment_lyra.payment_method_lyramulti'),
-                      ])]"
-            />
         </record>
     </data>
 </odoo>
